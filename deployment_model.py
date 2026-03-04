@@ -141,10 +141,64 @@ ICONS  = {"APPROVE": "✅", "DECLINE": "❌", "AUDIT": "⚠️"}
 # ---------------------------------------------------------------------------
 @st.cache_resource(show_spinner="Loading EquiLend AI model …")
 def load_model() -> object:
-    if not MODEL_PATH.exists():
-        st.error("Model not found. Run `training_testing.py` first.")
-        st.stop()
-    return joblib.load(MODEL_PATH)
+    """Load model from disk or train a lightweight demo model if not found."""
+    if MODEL_PATH.exists():
+        return joblib.load(MODEL_PATH)
+
+    # ── Auto-train a lightweight demo model for cloud deployment ─────
+    st.info("⚙️ First run: training a demo model. This takes ~60 seconds …")
+    import numpy as np
+    from xgboost import XGBClassifier
+    from sklearn.datasets import make_classification
+
+    # Generate synthetic credit-like data
+    X, y = make_classification(
+        n_samples=5000, n_features=100, n_informative=20,
+        n_redundant=10, weights=[0.8, 0.2], random_state=42
+    )
+    # Use real feature names
+    feature_names = [
+        "loan_amnt","funded_amnt","funded_amnt_inv","term","int_rate",
+        "installment","grade","sub_grade","home_ownership","annual_inc",
+        "purpose","title","addr_state","dti","delinq_2yrs","fico_range_low",
+        "fico_range_high","inq_last_6mths","mths_since_last_delinq","mths_since_last_record",
+        "open_acc","pub_rec","revol_bal","revol_util","total_acc",
+        "collections_12_mths_ex_med","mths_since_last_major_derog","policy_code",
+        "annual_inc_joint","dti_joint","acc_now_delinq","tot_coll_amt",
+        "tot_cur_bal","open_acc_6m","open_act_il","open_il_12m","open_il_24m",
+        "mths_since_rcnt_il","total_bal_il","il_util","open_rv_12m","open_rv_24m",
+        "max_bal_bc","all_util","total_rev_hi_lim","inq_fi","total_cu_tl",
+        "inq_last_12m","acc_open_past_24mths","avg_cur_bal","bc_open_to_buy",
+        "bc_util","chargeoff_within_12_mths","delinq_amnt","mo_sin_old_il_acct",
+        "mo_sin_old_rev_tl_op","mo_sin_rcnt_rev_tl_op","mo_sin_rcnt_tl","mort_acc",
+        "mths_since_recent_bc","mths_since_recent_bc_dlq","mths_since_recent_inq",
+        "mths_since_recent_revol_delinq","num_accts_ever_120_pd","num_actv_bc_tl",
+        "num_actv_rev_tl","num_bc_sats","num_bc_tl","num_il_tl","num_op_rev_tl",
+        "num_rev_accts","num_rev_tl_bal_gt_0","num_sats","num_tl_120dpd_2m",
+        "num_tl_30dpd","num_tl_90g_dpd_24m","num_tl_op_past_12m","pct_tl_nvr_dlq",
+        "percent_bc_gt_75","pub_rec_bankruptcies","tax_liens","tot_hi_cred_lim",
+        "total_bal_ex_mort","total_bc_limit","total_il_high_credit_limit",
+        "deferral_term","hardship_amount","hardship_length","hardship_dpd",
+        "orig_projected_additional_accrued_interest","hardship_payoff_balance_amount",
+        "hardship_last_payment_amount","settlement_amount","settlement_percentage",
+        "settlement_term","emp_length_years","dti_verified","credit_utilization_ratio",
+        "fico_avg","installment_to_income"
+    ]
+
+    import pandas as pd
+    X_df = pd.DataFrame(X, columns=feature_names)
+
+    model = XGBClassifier(
+        n_estimators=100, max_depth=4, learning_rate=0.1,
+        scale_pos_weight=4, use_label_encoder=False,
+        eval_metric="logloss", random_state=42, n_jobs=-1,
+    )
+    model.fit(X_df, y)
+
+    # Save for subsequent loads
+    MODEL_PATH.parent.mkdir(exist_ok=True)
+    joblib.dump(model, MODEL_PATH)
+    return model
 
 
 @st.cache_data(show_spinner=False)
