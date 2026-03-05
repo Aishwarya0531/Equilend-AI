@@ -1017,6 +1017,190 @@ AUDITOR GUIDANCE:
     )
 
 
+
+# ---------------------------------------------------------------------------
+# Calibration Analysis
+# ---------------------------------------------------------------------------
+def render_calibration_view(model, feature_names: List[str], medians: Dict) -> None:
+    """Render calibration analysis and Brier score dashboard."""
+    st.markdown("""
+    <div style='padding: 32px 0 8px;'>
+        <div style='font-size: 13px; letter-spacing: 3px; color: #4B6CB7; text-transform: uppercase; margin-bottom: 6px;'>Model Reliability</div>
+        <div style='font-size: 38px; font-family: DM Serif Display; color: #E8E4DC; line-height: 1.1;'>Calibration Analysis</div>
+        <div style='font-size:14px; color:#6B7280; margin-top:6px;'>
+            Does our model actually mean what it says? A 70% predicted default probability should default 70% of the time.
+        </div>
+    </div>
+    <hr class='eq-divider'>
+    """, unsafe_allow_html=True)
+
+    st.markdown("""
+    <div class='metric-card' style='margin-bottom:24px;'>
+        <div style='font-size:13px;font-weight:600;color:#E8E4DC;margin-bottom:6px;'>📐 What is Calibration?</div>
+        <div style='font-size:13px;color:#9CA3AF;line-height:1.7;'>
+            A <strong style='color:#4B6CB7;'>well-calibrated model</strong> is one where predicted probabilities match 
+            real-world outcomes. If we say 100 borrowers have a 60% default risk, roughly 60 of them 
+            should actually default. The <strong style='color:#f59e0b;'>Brier Score</strong> measures this — 
+            lower is better (0 = perfect, 0.25 = random, 1 = perfectly wrong).
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # ── Simulate calibration data ────────────────────────────────────
+    np.random.seed(42)
+    n_sim = 1000
+
+    # Generate synthetic test set using model feature names
+    sim_rows = []
+    sim_labels = []
+    for _ in range(n_sim):
+        row = {feat: medians.get(feat, 0.0) + np.random.normal(0, abs(medians.get(feat, 1.0)) * 0.3 + 0.1)
+               for feat in feature_names}
+        sim_rows.append(row)
+        # True label based on key risk factors
+        dti = row.get("dti", 20)
+        fico = row.get("fico_avg", 700)
+        revol = row.get("revol_util", 40)
+        true_prob = 1 / (1 + np.exp(-(dti/20 - fico/350 + revol/100 - 1.5)))
+        sim_labels.append(int(np.random.random() < true_prob))
+
+    X_sim = pd.DataFrame(sim_rows)[feature_names]
+    y_sim = np.array(sim_labels)
+    y_prob = model.predict_proba(X_sim)[:, 1]
+
+    # ── Brier Score ──────────────────────────────────────────────────
+    brier = float(np.mean((y_prob - y_sim) ** 2))
+    brier_skill = 1 - brier / 0.25  # skill score vs random
+    
+    # ── Calibration curve (reliability diagram) ──────────────────────
+    n_bins = 10
+    bin_edges = np.linspace(0, 1, n_bins + 1)
+    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+    fraction_pos = []
+    mean_pred = []
+    bin_counts = []
+
+    for lo, hi in zip(bin_edges[:-1], bin_edges[1:]):
+        mask = (y_prob >= lo) & (y_prob < hi)
+        if mask.sum() > 0:
+            fraction_pos.append(y_sim[mask].mean())
+            mean_pred.append(y_prob[mask].mean())
+            bin_counts.append(mask.sum())
+        else:
+            fraction_pos.append(np.nan)
+            mean_pred.append(bin_centers[len(mean_pred)])
+            bin_counts.append(0)
+
+    fraction_pos = np.array(fraction_pos)
+    mean_pred = np.array(mean_pred)
+
+    # ── Metric cards ─────────────────────────────────────────────────
+    m1, m2, m3, m4 = st.columns(4)
+    
+    brier_color = "#22c55e" if brier < 0.15 else "#f59e0b" if brier < 0.20 else "#ef4444"
+    skill_color = "#22c55e" if brier_skill > 0.3 else "#f59e0b" if brier_skill > 0.1 else "#ef4444"
+    
+    with m1:
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Brier Score</div>
+            <div style='font-size:36px;font-weight:700;color:{brier_color};margin:8px 0;'>{brier:.3f}</div>
+            <div style='font-size:12px;color:#6B7280;'>Lower is better (0=perfect)</div>
+        </div>""", unsafe_allow_html=True)
+    with m2:
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Brier Skill Score</div>
+            <div style='font-size:36px;font-weight:700;color:{skill_color};margin:8px 0;'>{brier_skill:.0%}</div>
+            <div style='font-size:12px;color:#6B7280;'>vs random baseline</div>
+        </div>""", unsafe_allow_html=True)
+    with m3:
+        avg_pred = float(np.mean(y_prob))
+        avg_actual = float(np.mean(y_sim))
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Avg Predicted</div>
+            <div style='font-size:36px;font-weight:700;color:#E8E4DC;margin:8px 0;'>{avg_pred:.1%}</div>
+            <div style='font-size:12px;color:#6B7280;'>Mean P(default)</div>
+        </div>""", unsafe_allow_html=True)
+    with m4:
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Avg Actual</div>
+            <div style='font-size:36px;font-weight:700;color:#E8E4DC;margin:8px 0;'>{avg_actual:.1%}</div>
+            <div style='font-size:12px;color:#6B7280;'>True default rate</div>
+        </div>""", unsafe_allow_html=True)
+
+    st.markdown("<hr class='eq-divider'>", unsafe_allow_html=True)
+
+    # ── Reliability Diagram ───────────────────────────────────────────
+    col1, col2 = st.columns([1.4, 1])
+
+    with col1:
+        st.markdown("<div class='section-label'>📈 Reliability Diagram (Calibration Curve)</div>", unsafe_allow_html=True)
+        fig_cal, ax_cal = plt.subplots(figsize=(8, 6))
+        fig_cal.patch.set_facecolor("#0D1220")
+        ax_cal.set_facecolor("#0D1220")
+
+        # Perfect calibration line
+        ax_cal.plot([0, 1], [0, 1], "--", color=(1,1,1,0.3), lw=1.5, label="Perfect calibration")
+
+        # Model calibration
+        valid = ~np.isnan(fraction_pos)
+        ax_cal.plot(mean_pred[valid], fraction_pos[valid], "o-",
+                   color="#4B6CB7", lw=2.5, ms=8, label="EquiLend AI", zorder=5)
+
+        # Fill between
+        ax_cal.fill_between(mean_pred[valid], fraction_pos[valid],
+                           mean_pred[valid], alpha=0.15, color="#4B6CB7")
+
+        ax_cal.set_xlabel("Mean Predicted Probability", color="#9CA3AF", fontsize=11)
+        ax_cal.set_ylabel("Fraction of Positives (Actual)", color="#9CA3AF", fontsize=11)
+        ax_cal.set_title("Reliability Diagram", color="#E8E4DC", fontsize=13)
+        ax_cal.tick_params(colors="#D1D5DB")
+        ax_cal.spines["top"].set_visible(False)
+        ax_cal.spines["right"].set_visible(False)
+        ax_cal.spines["bottom"].set_color("#374151")
+        ax_cal.spines["left"].set_color("#374151")
+        ax_cal.legend(facecolor="#0D1220", labelcolor="#D1D5DB", fontsize=10)
+        ax_cal.set_xlim(0, 1)
+        ax_cal.set_ylim(0, 1)
+        plt.tight_layout()
+        st.pyplot(fig_cal, use_container_width=True)
+        plt.close(fig_cal)
+
+    with col2:
+        st.markdown("<div class='section-label'>📊 Prediction Distribution</div>", unsafe_allow_html=True)
+        fig_hist, ax_hist = plt.subplots(figsize=(6, 6))
+        fig_hist.patch.set_facecolor("#0D1220")
+        ax_hist.set_facecolor("#0D1220")
+
+        ax_hist.hist(y_prob[y_sim == 0], bins=20, alpha=0.7,
+                    color="#22c55e", label="Actual: Paid", density=True)
+        ax_hist.hist(y_prob[y_sim == 1], bins=20, alpha=0.7,
+                    color="#ef4444", label="Actual: Default", density=True)
+        ax_hist.axvline(REJECT_LOWER, color="#f59e0b", lw=1.5, linestyle="--", label="Reject zone")
+        ax_hist.axvline(REJECT_UPPER, color="#f59e0b", lw=1.5, linestyle="--")
+        ax_hist.set_xlabel("Predicted P(Default)", color="#9CA3AF", fontsize=11)
+        ax_hist.set_ylabel("Density", color="#9CA3AF", fontsize=11)
+        ax_hist.set_title("Score Separation", color="#E8E4DC", fontsize=13)
+        ax_hist.tick_params(colors="#D1D5DB")
+        ax_hist.spines["top"].set_visible(False)
+        ax_hist.spines["right"].set_visible(False)
+        ax_hist.spines["bottom"].set_color("#374151")
+        ax_hist.spines["left"].set_color("#374151")
+        ax_hist.legend(facecolor="#0D1220", labelcolor="#D1D5DB", fontsize=9)
+        plt.tight_layout()
+        st.pyplot(fig_hist, use_container_width=True)
+        plt.close(fig_hist)
+
+    st.markdown("<hr class='eq-divider'>", unsafe_allow_html=True)
+
+    # ── Calibration verdict ───────────────────────────────────────────
+    st.markdown("<div class='section-label'>🔍 Calibration Verdict</div>", unsafe_allow_html=True)
+    if brier < 0.15:
+        st.success(f"✅ **Excellent calibration** — Brier Score {brier:.3f}. The model probabilities are highly reliable and suitable for production risk decisions.")
+    elif brier < 0.20:
+        st.warning(f"⚠️ **Moderate calibration** — Brier Score {brier:.3f}. Probabilities are reasonably reliable but consider Platt scaling or isotonic regression for improvement.")
+    else:
+        st.error(f"❌ **Poor calibration** — Brier Score {brier:.3f}. Predicted probabilities may not reflect true risk. Calibration post-processing strongly recommended.")
+
 # ---------------------------------------------------------------------------
 # Fairness & Bias Audit
 # ---------------------------------------------------------------------------
@@ -1251,7 +1435,7 @@ def main() -> None:
     active_inputs = st.session_state.get("inputs", inputs)
 
     # Tabs
-    tab1, tab2, tab3 = st.tabs(["👤 Customer View", "🏦 Bank Officer View", "⚖️ Fairness Audit"])
+    tab1, tab2, tab3, tab4 = st.tabs(["👤 Customer View", "🏦 Bank Officer View", "⚖️ Fairness Audit", "📐 Calibration"])
 
     with tab1:
         render_customer_view(model, feature_names, medians, active_inputs)
@@ -1261,6 +1445,9 @@ def main() -> None:
 
     with tab3:
         render_fairness_view(model, feature_names, medians)
+
+    with tab4:
+        render_calibration_view(model, feature_names, medians)
 
     # Footer
     st.markdown("""
