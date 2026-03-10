@@ -312,28 +312,36 @@ def render_sidebar_form() -> Dict:
     <hr style='border-color:rgba(255,255,255,0.06); margin-bottom:20px;'>
     """, unsafe_allow_html=True)
 
-    st.sidebar.markdown('<div class="section-label">Loan Details</div>', unsafe_allow_html=True)
-    loan_amnt     = st.sidebar.slider("Loan Amount ($)", 500, 40_000, 10_000, step=500)
-    term          = st.sidebar.selectbox("Term", [36, 60], format_func=lambda x: f"{x} months")
-    int_rate      = st.sidebar.slider("Interest Rate (%)", 5.0, 30.0, 12.5, step=0.25)
-    grade         = st.sidebar.selectbox("Credit Grade", ["A","B","C","D","E","F","G"], index=2)
+    # ── Section 1: Loan Details ──────────────────────────────────────
+    st.sidebar.markdown('<div class="section-label">📋 Loan Details</div>', unsafe_allow_html=True)
+    loan_amnt  = st.sidebar.slider("Loan Amount ($)", 500, 100_000, 10_000, step=500)
+    term       = st.sidebar.select_slider("Loan Term", options=["36 months", "60 months"])
+    term       = 36 if term == "36 months" else 60
+    grade      = st.sidebar.select_slider("Credit Grade", options=["A","B","C","D","E","F","G"], value="C")
 
-    st.sidebar.markdown('<div class="section-label" style="margin-top:16px;">Borrower Profile</div>', unsafe_allow_html=True)
-    annual_inc    = st.sidebar.slider("Annual Income ($)", 10_000, 300_000, 65_000, step=1_000)
-    dti           = st.sidebar.slider("Debt-to-Income (%)", 0.0, 50.0, 18.0, step=0.5)
-    emp_length    = st.sidebar.selectbox("Employment (years)", [0.5,1,2,3,4,5,6,7,8,9,10], index=4)
-    home          = st.sidebar.selectbox("Home Ownership", ["RENT","MORTGAGE","OWN","OTHER"])
+    # ── Section 2: Borrower Profile ──────────────────────────────────
+    st.sidebar.markdown('<div class="section-label" style="margin-top:16px;">👤 Borrower Profile</div>', unsafe_allow_html=True)
+    annual_inc = st.sidebar.slider("Annual Income ($)", 10_000, 300_000, 65_000, step=5_000)
+    dti        = st.sidebar.slider("Debt-to-Income Ratio (%)", 0.0, 50.0, 18.0, step=0.5)
+    home       = st.sidebar.selectbox("Home Ownership", ["RENT", "MORTGAGE", "OWN"])
+    emp_length = st.sidebar.select_slider("Employment Length", options=["<1 yr","1 yr","2 yrs","3 yrs","4 yrs","5 yrs","6 yrs","7 yrs","8 yrs","9 yrs","10+ yrs"], value="4 yrs")
+    emp_map    = {"<1 yr": 0.5, "1 yr": 1, "2 yrs": 2, "3 yrs": 3, "4 yrs": 4, "5 yrs": 5, "6 yrs": 6, "7 yrs": 7, "8 yrs": 8, "9 yrs": 9, "10+ yrs": 10}
+    emp_length = emp_map[emp_length]
 
-    st.sidebar.markdown('<div class="section-label" style="margin-top:16px;">Credit History</div>', unsafe_allow_html=True)
-    fico          = st.sidebar.slider("FICO Score", 580, 850, 700, step=5)
-    revol_util    = st.sidebar.slider("Revolving Utilisation (%)", 0.0, 100.0, 40.0, step=1.0)
-    revol_bal     = st.sidebar.number_input("Revolving Balance ($)", 0, 200_000, 12_000)
-    open_acc      = st.sidebar.slider("Open Accounts", 0, 40, 10)
-    delinq_2yrs   = st.sidebar.slider("Delinquencies (2yr)", 0, 10, 0)
-    pub_rec       = st.sidebar.slider("Public Records", 0, 5, 0)
-    inq_last_6mths= st.sidebar.slider("Inquiries (6mo)", 0, 10, 1)
-    total_acc     = st.sidebar.slider("Total Accounts", 1, 80, 22)
-    mort_acc      = st.sidebar.slider("Mortgage Accounts", 0, 10, 0)
+    # ── Section 3: Credit Profile ────────────────────────────────────
+    st.sidebar.markdown('<div class="section-label" style="margin-top:16px;">💳 Credit Profile</div>', unsafe_allow_html=True)
+    fico         = st.sidebar.slider("FICO Score", 580, 850, 700, step=5)
+    revol_util   = st.sidebar.slider("Credit Card Utilisation (%)", 0.0, 100.0, 40.0, step=1.0)
+    delinq_2yrs  = st.sidebar.select_slider("Delinquencies (last 2 yrs)", options=[0,1,2,3,4,5], value=0)
+    inq_last_6mths = st.sidebar.select_slider("Credit Inquiries (last 6 mo)", options=[0,1,2,3,4,5,6,7,8,9,10], value=1)
+    pub_rec      = st.sidebar.select_slider("Public Derogatory Records", options=[0,1,2,3,4,5], value=0)
+
+    # Derived (hidden from user)
+    int_rate   = {"A":6.5,"B":10.5,"C":14.5,"D":18.5,"E":22.5,"F":25.5,"G":28.5}[grade]
+    revol_bal  = annual_inc * (revol_util / 100) * 0.3
+    open_acc   = 10
+    total_acc  = 22
+    mort_acc   = 1 if home == "MORTGAGE" else 0
 
     # Derived features
     grade_ord  = ["A","B","C","D","E","F","G"].index(grade)
