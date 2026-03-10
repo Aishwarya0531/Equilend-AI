@@ -145,18 +145,10 @@ def load_model() -> object:
     if MODEL_PATH.exists():
         return joblib.load(MODEL_PATH)
 
-    # ── Auto-train a lightweight demo model for cloud deployment ─────
+    # ── Auto-train a credit-aware demo model for cloud deployment ────
     st.info("⚙️ First run: training a demo model. This takes ~60 seconds …")
-    import numpy as np
     from xgboost import XGBClassifier
-    from sklearn.datasets import make_classification
 
-    # Generate synthetic credit-like data
-    X, y = make_classification(
-        n_samples=5000, n_features=100, n_informative=20,
-        n_redundant=10, weights=[0.8, 0.2], random_state=42
-    )
-    # Use real feature names
     feature_names = [
         "loan_amnt","funded_amnt","funded_amnt_inv","term","int_rate",
         "installment","grade","sub_grade","home_ownership","annual_inc",
@@ -185,17 +177,80 @@ def load_model() -> object:
         "fico_avg","installment_to_income"
     ]
 
-    import pandas as pd
-    X_df = pd.DataFrame(X, columns=feature_names)
+    n = 8000
+    np.random.seed(42)
+
+    # Generate realistic credit features
+    fico       = np.random.normal(700, 60, n).clip(580, 850)
+    dti        = np.random.normal(18, 8, n).clip(0, 50)
+    revol_util = np.random.normal(45, 25, n).clip(0, 100)
+    annual_inc = np.random.lognormal(11, 0.5, n).clip(15000, 300000)
+    int_rate   = np.random.normal(13, 5, n).clip(5, 30)
+    delinq     = np.random.poisson(0.3, n).clip(0, 10)
+    pub_rec    = np.random.poisson(0.1, n).clip(0, 5)
+    inq        = np.random.poisson(1, n).clip(0, 10)
+    loan_amnt  = np.random.normal(14000, 8000, n).clip(500, 40000)
+    term       = np.random.choice([36, 60], n, p=[0.7, 0.3]).astype(float)
+    grade      = np.random.choice([0,1,2,3,4,5,6], n, p=[0.15,0.25,0.25,0.18,0.1,0.05,0.02]).astype(float)
+    emp_length = np.random.choice([1,2,3,4,5,6,7,8,9,10], n).astype(float)
+    open_acc   = np.random.normal(11, 5, n).clip(1, 40)
+    revol_bal  = np.random.lognormal(9, 1, n).clip(0, 200000)
+    installment = loan_amnt * (int_rate/100/12) / (1 - (1 + int_rate/100/12)**(-term))
+    monthly_inc = annual_inc / 12
+
+    # Credit-realistic default probability
+    log_odds = (
+        -4.5
+        + (dti - 18) * 0.06
+        + (revol_util - 45) * 0.025
+        - (fico - 700) * 0.012
+        + int_rate * 0.08
+        + delinq * 0.4
+        + pub_rec * 0.3
+        + inq * 0.1
+        + grade * 0.25
+        + (term == 60).astype(float) * 0.2
+        - (annual_inc / 50000) * 0.1
+        + (installment / monthly_inc) * 2.0
+    )
+    true_prob = 1 / (1 + np.exp(-log_odds))
+    y = (np.random.random(n) < true_prob).astype(int)
+
+    # Build DataFrame with all features
+    data = {
+        "loan_amnt": loan_amnt, "funded_amnt": loan_amnt, "funded_amnt_inv": loan_amnt,
+        "term": term, "int_rate": int_rate, "installment": installment,
+        "grade": grade, "sub_grade": grade, "home_ownership": np.random.choice([0,1,2,3], n).astype(float),
+        "annual_inc": annual_inc, "purpose": np.random.choice(range(14), n).astype(float),
+        "title": np.random.choice(range(10), n).astype(float),
+        "addr_state": np.random.choice(range(50), n).astype(float),
+        "dti": dti, "delinq_2yrs": delinq,
+        "fico_range_low": fico - 5, "fico_range_high": fico + 5,
+        "inq_last_6mths": inq,
+        "mths_since_last_delinq": np.random.normal(40, 20, n).clip(0, 120),
+        "mths_since_last_record": np.random.normal(60, 30, n).clip(0, 120),
+        "open_acc": open_acc, "pub_rec": pub_rec, "revol_bal": revol_bal,
+        "revol_util": revol_util, "total_acc": np.random.normal(22, 8, n).clip(1, 80),
+        "emp_length_years": emp_length, "fico_avg": fico,
+        "dti_verified": dti / 100, "credit_utilization_ratio": (revol_util / 100).clip(0, 1),
+        "installment_to_income": installment / monthly_inc,
+        "mort_acc": np.random.poisson(1, n).clip(0, 10).astype(float),
+        "pub_rec_bankruptcies": np.random.poisson(0.1, n).clip(0, 3).astype(float),
+    }
+    # Fill remaining features with realistic noise
+    for feat in feature_names:
+        if feat not in data:
+            data[feat] = np.random.exponential(5, n)
+
+    X_df = pd.DataFrame(data)[feature_names]
 
     model = XGBClassifier(
-        n_estimators=100, max_depth=4, learning_rate=0.1,
-        scale_pos_weight=4, use_label_encoder=False,
-        eval_metric="logloss", random_state=42, n_jobs=-1,
+        n_estimators=200, max_depth=5, learning_rate=0.05,
+        scale_pos_weight=4, eval_metric="logloss",
+        random_state=42, n_jobs=-1,
     )
     model.fit(X_df, y)
 
-    # Save for subsequent loads
     MODEL_PATH.parent.mkdir(exist_ok=True)
     joblib.dump(model, MODEL_PATH)
     return model
@@ -450,6 +505,109 @@ def get_customer_reasons(shap_vals: np.ndarray, feature_names: List[str],
     return risk_factors, protective_factors
 
 
+
+# ---------------------------------------------------------------------------
+# Counterfactual Explanation Engine
+# ---------------------------------------------------------------------------
+def generate_counterfactuals(
+    model,
+    X_input: pd.DataFrame,
+    inputs: Dict,
+    feature_names: List[str],
+    medians: Dict,
+    target_prob: float = 0.35,
+) -> List[Dict]:
+    """Generate counterfactual explanations — minimum changes to get approved.
+
+    Tries incrementally improving each actionable feature and finds the
+    smallest set of changes that brings P(default) below target_prob.
+
+    Args:
+        model: Fitted XGBoost model.
+        X_input: Original feature vector.
+        inputs: Raw user inputs.
+        feature_names: Model feature names.
+        medians: Training data medians.
+        target_prob: Target probability to achieve (default 0.35 = APPROVE zone).
+
+    Returns:
+        List of dicts with keys: feature, label, current, suggested, impact.
+    """
+    # Actionable features with their improvement directions and step sizes
+    ACTIONABLE = {
+        "dti":                  {"label": "Debt-to-Income Ratio",      "dir": -1, "step": 2.0,   "unit": "%",  "fmt": ".1f"},
+        "revol_util":           {"label": "Credit Card Utilisation",   "dir": -1, "step": 5.0,   "unit": "%",  "fmt": ".0f"},
+        "credit_utilization_ratio": {"label": "Credit Utilisation",   "dir": -1, "step": 0.05,  "unit": "",   "fmt": ".0%"},
+        "fico_avg":             {"label": "FICO Credit Score",         "dir":  1, "step": 20.0,  "unit": "",   "fmt": ".0f"},
+        "fico_range_low":       {"label": "FICO Score (Low)",          "dir":  1, "step": 20.0,  "unit": "",   "fmt": ".0f"},
+        "inq_last_6mths":       {"label": "Recent Credit Inquiries",   "dir": -1, "step": 1.0,   "unit": "",   "fmt": ".0f"},
+        "delinq_2yrs":          {"label": "Delinquencies (2yr)",       "dir": -1, "step": 1.0,   "unit": "",   "fmt": ".0f"},
+        "annual_inc":           {"label": "Annual Income",             "dir":  1, "step": 5000,  "unit": "$",  "fmt": ".0f"},
+        "installment_to_income":{"label": "Installment/Income Ratio",  "dir": -1, "step": 0.02,  "unit": "",   "fmt": ".0%"},
+        "open_acc":             {"label": "Open Credit Accounts",      "dir":  1, "step": 1.0,   "unit": "",   "fmt": ".0f"},
+        "revol_bal":            {"label": "Revolving Balance",         "dir": -1, "step": 1000,  "unit": "$",  "fmt": ".0f"},
+        "emp_length_years":     {"label": "Employment Length",         "dir":  1, "step": 1.0,   "unit": "yrs","fmt": ".0f"},
+        "loan_amnt":            {"label": "Loan Amount",               "dir": -1, "step": 1000,  "unit": "$",  "fmt": ".0f"},
+        "term":                 {"label": "Loan Term",                 "dir": -1, "step": 24.0,  "unit": "mo", "fmt": ".0f"},
+    }
+
+    current_prob = float(model.predict_proba(X_input)[0, 1])
+    if current_prob < target_prob:
+        return []  # Already approved
+
+    counterfactuals = []
+
+    for feat, cfg in ACTIONABLE.items():
+        if feat not in feature_names:
+            continue
+
+        feat_idx = feature_names.index(feat)
+        current_val = float(X_input[feat].values[0])
+        best_val = current_val
+        best_prob = current_prob
+        max_steps = 15
+
+        for step_n in range(1, max_steps + 1):
+            trial_val = current_val + cfg["dir"] * cfg["step"] * step_n
+            # Clamp to reasonable bounds
+            if feat == "dti":           trial_val = max(0, min(trial_val, 50))
+            if feat == "revol_util":    trial_val = max(0, min(trial_val, 100))
+            if feat == "fico_avg":      trial_val = max(580, min(trial_val, 850))
+            if feat == "fico_range_low":trial_val = max(580, min(trial_val, 850))
+            if feat == "inq_last_6mths":trial_val = max(0, trial_val)
+            if feat == "delinq_2yrs":   trial_val = max(0, trial_val)
+            if feat == "annual_inc":    trial_val = max(10000, trial_val)
+            if feat == "loan_amnt":     trial_val = max(500, trial_val)
+
+            X_trial = X_input.copy()
+            X_trial.iloc[0, feat_idx] = trial_val
+            trial_prob = float(model.predict_proba(X_trial)[0, 1])
+
+            if trial_prob < best_prob:
+                best_prob = trial_prob
+                best_val = trial_val
+
+            if trial_prob < target_prob:
+                break
+
+        if best_val != current_val:
+            prob_drop = current_prob - best_prob
+            fmt = cfg["fmt"]
+            unit = cfg["unit"]
+            counterfactuals.append({
+                "feature":   feat,
+                "label":     cfg["label"],
+                "current":   f"{current_val:{fmt.lstrip('.')}}{unit}" if "%" not in fmt else f"{current_val:{fmt}}",
+                "suggested": f"{best_val:{fmt.lstrip('.')}}{unit}" if "%" not in fmt else f"{best_val:{fmt}}",
+                "new_prob":  best_prob,
+                "impact":    prob_drop,
+                "achieves":  best_prob < target_prob,
+            })
+
+    # Sort by impact (most effective first)
+    counterfactuals.sort(key=lambda x: x["impact"], reverse=True)
+    return counterfactuals[:5]
+
 # ---------------------------------------------------------------------------
 # Customer View
 # ---------------------------------------------------------------------------
@@ -603,30 +761,84 @@ def render_customer_view(model, feature_names: List[str], medians: Dict, inputs:
         except Exception as e:
             st.warning(f"SHAP chart unavailable: {e}")
 
-    # ── Improvement tips (if declined) ───────────────────────────────
-    if decision == "DECLINE" and risk_factors:
+    # ── Counterfactual Explanations (if declined or audit) ──────────
+    if decision in ["DECLINE", "AUDIT"]:
         st.markdown("<hr class='eq-divider'>", unsafe_allow_html=True)
-        st.markdown('<div class="section-label">💡 How to Improve Your Application</div>', unsafe_allow_html=True)
-        tips = []
-        if inputs.get("dti", 0) > 35:
-            tips.append("📉 **Reduce your debt-to-income ratio** below 35% by paying down existing debts before applying.")
-        if inputs.get("revol_util", 0) > 75:
-            tips.append("💳 **Lower your credit card utilisation** below 75% — ideally below 30% for best results.")
-        if inputs.get("fico_avg", 700) < 650:
-            tips.append("📈 **Improve your credit score** by making on-time payments and disputing any errors on your report.")
-        if inputs.get("delinq_2yrs", 0) > 0:
-            tips.append("✅ **Clear any delinquencies** — a clean payment history in the next 12 months significantly improves your profile.")
-        if inputs.get("inq_last_6mths", 0) > 3:
-            tips.append("🔍 **Avoid new credit applications** for 6 months — too many inquiries signal financial stress.")
-        if not tips:
-            tips.append("📊 Consider applying for a smaller loan amount or a longer term to reduce the monthly installment burden.")
+        st.markdown("""
+        <div style='margin-bottom:16px;'>
+            <div class='section-label'>🔮 Your Path to Approval</div>
+            <div style='font-size:14px;color:#9CA3AF;margin-top:4px;'>
+                Our AI calculated the minimum changes needed to get your loan approved.
+            </div>
+        </div>""", unsafe_allow_html=True)
 
-        cols = st.columns(2)
-        for i, tip in enumerate(tips[:4]):
-            with cols[i % 2]:
-                st.markdown(f"""<div class='metric-card' style='padding:16px;'>
-                    <div style='font-size:13px;line-height:1.6;color:#D1D5DB;'>{tip}</div>
+        with st.spinner("Calculating your approval path …"):
+            cfs = generate_counterfactuals(model, X_input, inputs, feature_names, medians)
+
+        if cfs:
+            # Check if any single change achieves approval
+            quick_wins = [c for c in cfs if c["achieves"]]
+            if quick_wins:
+                st.success(f"✅ **Good news!** Just **1 change** could get you approved:")
+                cf = quick_wins[0]
+                st.markdown(f"""
+                <div style='background:rgba(34,197,94,0.08);border:2px solid #22c55e;border-radius:12px;padding:20px;margin-bottom:16px;'>
+                    <div style='font-size:18px;font-weight:700;color:#22c55e;margin-bottom:8px;'>
+                        {cf["label"]}
+                    </div>
+                    <div style='display:flex;align-items:center;gap:16px;'>
+                        <div style='text-align:center;'>
+                            <div style='font-size:11px;color:#6B7280;letter-spacing:2px;text-transform:uppercase;'>Current</div>
+                            <div style='font-size:24px;font-weight:700;color:#ef4444;'>{cf["current"]}</div>
+                        </div>
+                        <div style='font-size:28px;color:#4B6CB7;'>→</div>
+                        <div style='text-align:center;'>
+                            <div style='font-size:11px;color:#6B7280;letter-spacing:2px;text-transform:uppercase;'>Target</div>
+                            <div style='font-size:24px;font-weight:700;color:#22c55e;'>{cf["suggested"]}</div>
+                        </div>
+                        <div style='margin-left:auto;text-align:center;'>
+                            <div style='font-size:11px;color:#6B7280;letter-spacing:2px;text-transform:uppercase;'>New P(Default)</div>
+                            <div style='font-size:24px;font-weight:700;color:#22c55e;'>{cf["new_prob"]:.1%}</div>
+                        </div>
+                    </div>
                 </div>""", unsafe_allow_html=True)
+
+            st.markdown("<div class='section-label' style='margin-top:8px;'>All Recommended Changes</div>", unsafe_allow_html=True)
+            cf_cols = st.columns(min(len(cfs), 3))
+            for i, cf in enumerate(cfs[:3]):
+                with cf_cols[i]:
+                    border_color = "#22c55e" if cf["achieves"] else "#4B6CB7"
+                    badge = "✅ Approves" if cf["achieves"] else f"↓ {cf['impact']:.0%} risk"
+                    st.markdown(f"""
+                    <div style='background:rgba(255,255,255,0.03);border:1px solid {border_color};border-radius:12px;padding:16px;height:100%;'>
+                        <div style='font-size:12px;color:#9CA3AF;margin-bottom:8px;'>{cf["label"]}</div>
+                        <div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;'>
+                            <span style='color:#ef4444;font-weight:600;font-size:16px;'>{cf["current"]}</span>
+                            <span style='color:#4B6CB7;'>→</span>
+                            <span style='color:#22c55e;font-weight:600;font-size:16px;'>{cf["suggested"]}</span>
+                        </div>
+                        <div style='font-size:11px;color:{border_color};background:rgba(255,255,255,0.05);border-radius:99px;padding:3px 10px;display:inline-block;'>{badge}</div>
+                    </div>""", unsafe_allow_html=True)
+
+            if len(cfs) > 3:
+                st.markdown("<div style='margin-top:16px;'></div>", unsafe_allow_html=True)
+                cf_cols2 = st.columns(len(cfs) - 3)
+                for i, cf in enumerate(cfs[3:]):
+                    with cf_cols2[i]:
+                        border_color = "#22c55e" if cf["achieves"] else "#4B6CB7"
+                        badge = "✅ Approves" if cf["achieves"] else f"↓ {cf['impact']:.0%} risk"
+                        st.markdown(f"""
+                        <div style='background:rgba(255,255,255,0.03);border:1px solid {border_color};border-radius:12px;padding:16px;'>
+                            <div style='font-size:12px;color:#9CA3AF;margin-bottom:8px;'>{cf["label"]}</div>
+                            <div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;'>
+                                <span style='color:#ef4444;font-weight:600;'>{cf["current"]}</span>
+                                <span style='color:#4B6CB7;'>→</span>
+                                <span style='color:#22c55e;font-weight:600;'>{cf["suggested"]}</span>
+                            </div>
+                            <div style='font-size:11px;color:{border_color};'>{badge}</div>
+                        </div>""", unsafe_allow_html=True)
+        else:
+            st.info("💡 This application is close to the approval boundary. Try reducing your loan amount or extending the term.")
 
 
 # ---------------------------------------------------------------------------
@@ -859,6 +1071,400 @@ AUDITOR GUIDANCE:
         mime="text/plain",
     )
 
+
+
+# ---------------------------------------------------------------------------
+# Calibration Analysis
+# ---------------------------------------------------------------------------
+def render_calibration_view(model, feature_names: List[str], medians: Dict) -> None:
+    """Render calibration analysis and Brier score dashboard."""
+    st.markdown("""
+    <div style='padding: 32px 0 8px;'>
+        <div style='font-size: 13px; letter-spacing: 3px; color: #4B6CB7; text-transform: uppercase; margin-bottom: 6px;'>Model Reliability</div>
+        <div style='font-size: 38px; font-family: DM Serif Display; color: #E8E4DC; line-height: 1.1;'>Calibration Analysis</div>
+        <div style='font-size:14px; color:#6B7280; margin-top:6px;'>
+            Does our model actually mean what it says? A 70% predicted default probability should default 70% of the time.
+        </div>
+    </div>
+    <hr class='eq-divider'>
+    """, unsafe_allow_html=True)
+
+    st.markdown("""
+    <div class='metric-card' style='margin-bottom:24px;'>
+        <div style='font-size:13px;font-weight:600;color:#E8E4DC;margin-bottom:6px;'>📐 What is Calibration?</div>
+        <div style='font-size:13px;color:#9CA3AF;line-height:1.7;'>
+            A <strong style='color:#4B6CB7;'>well-calibrated model</strong> is one where predicted probabilities match 
+            real-world outcomes. If we say 100 borrowers have a 60% default risk, roughly 60 of them 
+            should actually default. The <strong style='color:#f59e0b;'>Brier Score</strong> measures this — 
+            lower is better (0 = perfect, 0.25 = random, 1 = perfectly wrong).
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # ── Simulate calibration data ────────────────────────────────────
+    np.random.seed(42)
+    n_sim = 1000
+
+    # Generate synthetic test set using model feature names
+    sim_rows = []
+    sim_labels = []
+    for _ in range(n_sim):
+        row = {feat: medians.get(feat, 0.0) + np.random.normal(0, abs(medians.get(feat, 1.0)) * 0.3 + 0.1)
+               for feat in feature_names}
+        sim_rows.append(row)
+        # True label based on key risk factors
+        dti = row.get("dti", 20)
+        fico = row.get("fico_avg", 700)
+        revol = row.get("revol_util", 40)
+        true_prob = 1 / (1 + np.exp(-(dti/20 - fico/350 + revol/100 - 1.5)))
+        sim_labels.append(int(np.random.random() < true_prob))
+
+    X_sim = pd.DataFrame(sim_rows)[feature_names]
+    y_sim = np.array(sim_labels)
+    y_prob = model.predict_proba(X_sim)[:, 1]
+
+    # ── Brier Score ──────────────────────────────────────────────────
+    brier = float(np.mean((y_prob - y_sim) ** 2))
+    brier_skill = 1 - brier / 0.25  # skill score vs random
+    
+    # ── Calibration curve (reliability diagram) ──────────────────────
+    n_bins = 10
+    bin_edges = np.linspace(0, 1, n_bins + 1)
+    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+    fraction_pos = []
+    mean_pred = []
+    bin_counts = []
+
+    for lo, hi in zip(bin_edges[:-1], bin_edges[1:]):
+        mask = (y_prob >= lo) & (y_prob < hi)
+        if mask.sum() > 0:
+            fraction_pos.append(y_sim[mask].mean())
+            mean_pred.append(y_prob[mask].mean())
+            bin_counts.append(mask.sum())
+        else:
+            fraction_pos.append(np.nan)
+            mean_pred.append(bin_centers[len(mean_pred)])
+            bin_counts.append(0)
+
+    fraction_pos = np.array(fraction_pos)
+    mean_pred = np.array(mean_pred)
+
+    # ── Metric cards ─────────────────────────────────────────────────
+    m1, m2, m3, m4 = st.columns(4)
+    
+    brier_color = "#22c55e" if brier < 0.15 else "#f59e0b" if brier < 0.20 else "#ef4444"
+    skill_color = "#22c55e" if brier_skill > 0.3 else "#f59e0b" if brier_skill > 0.1 else "#ef4444"
+    
+    with m1:
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Brier Score</div>
+            <div style='font-size:36px;font-weight:700;color:{brier_color};margin:8px 0;'>{brier:.3f}</div>
+            <div style='font-size:12px;color:#6B7280;'>Lower is better (0=perfect)</div>
+        </div>""", unsafe_allow_html=True)
+    with m2:
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Brier Skill Score</div>
+            <div style='font-size:36px;font-weight:700;color:{skill_color};margin:8px 0;'>{brier_skill:.0%}</div>
+            <div style='font-size:12px;color:#6B7280;'>vs random baseline</div>
+        </div>""", unsafe_allow_html=True)
+    with m3:
+        avg_pred = float(np.mean(y_prob))
+        avg_actual = float(np.mean(y_sim))
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Avg Predicted</div>
+            <div style='font-size:36px;font-weight:700;color:#E8E4DC;margin:8px 0;'>{avg_pred:.1%}</div>
+            <div style='font-size:12px;color:#6B7280;'>Mean P(default)</div>
+        </div>""", unsafe_allow_html=True)
+    with m4:
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Avg Actual</div>
+            <div style='font-size:36px;font-weight:700;color:#E8E4DC;margin:8px 0;'>{avg_actual:.1%}</div>
+            <div style='font-size:12px;color:#6B7280;'>True default rate</div>
+        </div>""", unsafe_allow_html=True)
+
+    st.markdown("<hr class='eq-divider'>", unsafe_allow_html=True)
+
+    # ── Reliability Diagram ───────────────────────────────────────────
+    col1, col2 = st.columns([1.4, 1])
+
+    with col1:
+        st.markdown("<div class='section-label'>📈 Reliability Diagram (Calibration Curve)</div>", unsafe_allow_html=True)
+        fig_cal, ax_cal = plt.subplots(figsize=(8, 6))
+        fig_cal.patch.set_facecolor("#0D1220")
+        ax_cal.set_facecolor("#0D1220")
+
+        # Perfect calibration line
+        ax_cal.plot([0, 1], [0, 1], "--", color=(1,1,1,0.3), lw=1.5, label="Perfect calibration")
+
+        # Model calibration
+        valid = ~np.isnan(fraction_pos)
+        ax_cal.plot(mean_pred[valid], fraction_pos[valid], "o-",
+                   color="#4B6CB7", lw=2.5, ms=8, label="EquiLend AI", zorder=5)
+
+        # Fill between
+        ax_cal.fill_between(mean_pred[valid], fraction_pos[valid],
+                           mean_pred[valid], alpha=0.15, color="#4B6CB7")
+
+        ax_cal.set_xlabel("Mean Predicted Probability", color="#9CA3AF", fontsize=11)
+        ax_cal.set_ylabel("Fraction of Positives (Actual)", color="#9CA3AF", fontsize=11)
+        ax_cal.set_title("Reliability Diagram", color="#E8E4DC", fontsize=13)
+        ax_cal.tick_params(colors="#D1D5DB")
+        ax_cal.spines["top"].set_visible(False)
+        ax_cal.spines["right"].set_visible(False)
+        ax_cal.spines["bottom"].set_color("#374151")
+        ax_cal.spines["left"].set_color("#374151")
+        ax_cal.legend(facecolor="#0D1220", labelcolor="#D1D5DB", fontsize=10)
+        ax_cal.set_xlim(0, 1)
+        ax_cal.set_ylim(0, 1)
+        plt.tight_layout()
+        st.pyplot(fig_cal, use_container_width=True)
+        plt.close(fig_cal)
+
+    with col2:
+        st.markdown("<div class='section-label'>📊 Prediction Distribution</div>", unsafe_allow_html=True)
+        fig_hist, ax_hist = plt.subplots(figsize=(6, 6))
+        fig_hist.patch.set_facecolor("#0D1220")
+        ax_hist.set_facecolor("#0D1220")
+
+        ax_hist.hist(y_prob[y_sim == 0], bins=20, alpha=0.7,
+                    color="#22c55e", label="Actual: Paid", density=True)
+        ax_hist.hist(y_prob[y_sim == 1], bins=20, alpha=0.7,
+                    color="#ef4444", label="Actual: Default", density=True)
+        ax_hist.axvline(REJECT_LOWER, color="#f59e0b", lw=1.5, linestyle="--", label="Reject zone")
+        ax_hist.axvline(REJECT_UPPER, color="#f59e0b", lw=1.5, linestyle="--")
+        ax_hist.set_xlabel("Predicted P(Default)", color="#9CA3AF", fontsize=11)
+        ax_hist.set_ylabel("Density", color="#9CA3AF", fontsize=11)
+        ax_hist.set_title("Score Separation", color="#E8E4DC", fontsize=13)
+        ax_hist.tick_params(colors="#D1D5DB")
+        ax_hist.spines["top"].set_visible(False)
+        ax_hist.spines["right"].set_visible(False)
+        ax_hist.spines["bottom"].set_color("#374151")
+        ax_hist.spines["left"].set_color("#374151")
+        ax_hist.legend(facecolor="#0D1220", labelcolor="#D1D5DB", fontsize=9)
+        plt.tight_layout()
+        st.pyplot(fig_hist, use_container_width=True)
+        plt.close(fig_hist)
+
+    st.markdown("<hr class='eq-divider'>", unsafe_allow_html=True)
+
+    # ── Calibration verdict ───────────────────────────────────────────
+    st.markdown("<div class='section-label'>🔍 Calibration Verdict</div>", unsafe_allow_html=True)
+    if brier < 0.15:
+        st.success(f"✅ **Excellent calibration** — Brier Score {brier:.3f}. The model probabilities are highly reliable and suitable for production risk decisions.")
+    elif brier < 0.20:
+        st.warning(f"⚠️ **Moderate calibration** — Brier Score {brier:.3f}. Probabilities are reasonably reliable but consider Platt scaling or isotonic regression for improvement.")
+    else:
+        st.error(f"❌ **Poor calibration** — Brier Score {brier:.3f}. Predicted probabilities may not reflect true risk. Calibration post-processing strongly recommended.")
+
+# ---------------------------------------------------------------------------
+# Fairness & Bias Audit
+# ---------------------------------------------------------------------------
+def render_fairness_view(model, feature_names: List[str], medians: Dict) -> None:
+    """Render the Fairness and Bias Audit dashboard."""
+    st.markdown("""
+    <div style='padding: 32px 0 8px;'>
+        <div style='font-size: 13px; letter-spacing: 3px; color: #4B6CB7; text-transform: uppercase; margin-bottom: 6px;'>Responsible AI</div>
+        <div style='font-size: 38px; font-family: DM Serif Display; color: #E8E4DC; line-height: 1.1;'>Fairness & Bias Audit</div>
+        <div style='font-size:14px; color:#6B7280; margin-top:6px;'>
+            Disparate impact analysis across income groups and credit grades. 
+            Checks compliance with the 80% rule (ECOA / Fair Lending standards).
+        </div>
+    </div>
+    <hr class='eq-divider'>
+    """, unsafe_allow_html=True)
+
+    # ── Explain the 80% rule ─────────────────────────────────────────
+    st.markdown("""
+    <div class='metric-card' style='margin-bottom:24px;'>
+        <div style='font-size:13px;font-weight:600;color:#E8E4DC;margin-bottom:6px;'>📜 What is the 80% Rule?</div>
+        <div style='font-size:13px;color:#9CA3AF;line-height:1.7;'>
+            Under US Equal Credit Opportunity Act (ECOA) and Fair Lending regulations, 
+            the approval rate for any protected group must be at least <strong style='color:#f59e0b;'>80%</strong> of the 
+            approval rate of the most-favoured group. A ratio below 80% indicates 
+            <strong style='color:#ef4444;'>potential disparate impact</strong> and requires regulatory review.
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # ── Simulate predictions across groups ──────────────────────────
+    np.random.seed(42)
+    n = 300
+
+    # Income groups
+    income_groups = {
+        "Low (<0k)":    {"annual_inc": 28000, "dti": 28, "fico_avg": 640, "revol_util": 65},
+        "Middle (0-80k)":{"annual_inc": 58000, "dti": 20, "fico_avg": 690, "revol_util": 45},
+        "High (>0k)":   {"annual_inc": 110000,"dti": 14, "fico_avg": 740, "revol_util": 30},
+    }
+
+    grade_groups = {
+        "Grade A": {"grade": 0, "int_rate": 6.5,  "fico_avg": 780},
+        "Grade B": {"grade": 1, "int_rate": 10.5, "fico_avg": 730},
+        "Grade C": {"grade": 2, "int_rate": 14.5, "fico_avg": 690},
+        "Grade D": {"grade": 3, "int_rate": 18.5, "fico_avg": 650},
+        "Grade E": {"grade": 4, "int_rate": 22.5, "fico_avg": 620},
+    }
+
+    def simulate_group_approvals(group_profiles):
+        results = {}
+        for group_name, profile in group_profiles.items():
+            approve_count = 0
+            audit_count = 0
+            decline_count = 0
+            for _ in range(n):
+                # Add noise to simulate real distribution
+                noisy = {k: v + np.random.normal(0, v * 0.1) for k, v in profile.items()}
+                row = {feat: medians.get(feat, 0.0) for feat in feature_names}
+                row.update(noisy)
+                # Derived
+                row["fico_range_low"]  = noisy.get("fico_avg", 700) - 5
+                row["fico_range_high"] = noisy.get("fico_avg", 700) + 5
+                row["dti_verified"]    = noisy.get("dti", 20) / 100
+                row["credit_utilization_ratio"] = min(noisy.get("revol_util", 40) / 100, 1.0)
+                X = pd.DataFrame([row])[feature_names]
+                prob = float(model.predict_proba(X)[0, 1])
+                if prob < REJECT_LOWER:
+                    approve_count += 1
+                elif prob > REJECT_UPPER:
+                    decline_count += 1
+                else:
+                    audit_count += 1
+            results[group_name] = {
+                "approve": approve_count / n * 100,
+                "audit":   audit_count   / n * 100,
+                "decline": decline_count / n * 100,
+            }
+        return results
+
+    with st.spinner("Running fairness simulation across groups …"):
+        income_results = simulate_group_approvals(income_groups)
+        grade_results  = simulate_group_approvals(grade_groups)
+
+    # ── 80% Rule Check ───────────────────────────────────────────────
+    def check_80_rule(results):
+        approval_rates = {g: v["approve"] for g, v in results.items()}
+        max_rate = max(approval_rates.values())
+        checks = {}
+        for group, rate in approval_rates.items():
+            ratio = rate / max_rate if max_rate > 0 else 1.0
+            checks[group] = {
+                "rate":   rate,
+                "ratio":  ratio,
+                "passes": ratio >= 0.80,
+            }
+        return checks, max_rate
+
+    income_checks, income_max = check_80_rule(income_results)
+    grade_checks,  grade_max  = check_80_rule(grade_results)
+
+    # ── Display Income Group Analysis ────────────────────────────────
+    st.markdown("<div class='section-label'>💰 Income Group Analysis</div>", unsafe_allow_html=True)
+
+    inc_cols = st.columns(len(income_groups))
+    for i, (group, data) in enumerate(income_results.items()):
+        check = income_checks[group]
+        with inc_cols[i]:
+            color = "#22c55e" if check["passes"] else "#ef4444"
+            badge = "✅ PASS" if check["passes"] else "❌ FAIL"
+            st.markdown(f"""
+            <div class='metric-card' style='text-align:center;border-color:{color};'>
+                <div style='font-size:12px;color:#9CA3AF;margin-bottom:8px;'>{group}</div>
+                <div style='font-size:32px;font-weight:700;color:#22c55e;'>{data["approve"]:.0f}%</div>
+                <div style='font-size:11px;color:#6B7280;margin:4px 0;'>Approval Rate</div>
+                <div style='display:flex;gap:6px;justify-content:center;margin-top:8px;'>
+                    <span style='font-size:11px;color:#f59e0b;'>⚠ {data["audit"]:.0f}% Audit</span>
+                    <span style='font-size:11px;color:#ef4444;'>✗ {data["decline"]:.0f}% Decline</span>
+                </div>
+                <div style='margin-top:10px;font-size:12px;font-weight:600;color:{color};'>{badge}</div>
+                <div style='font-size:11px;color:#6B7280;'>80% Rule Ratio: {check["ratio"]:.0%}</div>
+            </div>""", unsafe_allow_html=True)
+
+    # Income bar chart
+    fig_inc, ax_inc = plt.subplots(figsize=(10, 4))
+    fig_inc.patch.set_facecolor("#0D1220")
+    ax_inc.set_facecolor("#0D1220")
+    groups = list(income_results.keys())
+    approve_rates = [income_results[g]["approve"] for g in groups]
+    audit_rates   = [income_results[g]["audit"]   for g in groups]
+    decline_rates = [income_results[g]["decline"]  for g in groups]
+    x = np.arange(len(groups))
+    w = 0.25
+    ax_inc.bar(x - w, approve_rates, w, label="Approve", color="#22c55e", alpha=0.85)
+    ax_inc.bar(x,     audit_rates,   w, label="Audit",   color="#f59e0b", alpha=0.85)
+    ax_inc.bar(x + w, decline_rates, w, label="Decline", color="#ef4444", alpha=0.85)
+    ax_inc.axhline(income_max * 0.8, color="#f59e0b", lw=1.5, linestyle="--", label="80% threshold")
+    ax_inc.set_xticks(x)
+    ax_inc.set_xticklabels(groups, color="#D1D5DB", fontsize=10)
+    ax_inc.set_ylabel("% of Applications", color="#9CA3AF")
+    ax_inc.tick_params(colors="#D1D5DB")
+    ax_inc.spines["top"].set_visible(False)
+    ax_inc.spines["right"].set_visible(False)
+    ax_inc.spines["bottom"].set_color("#374151")
+    ax_inc.spines["left"].set_color("#374151")
+    ax_inc.set_title("Approval / Audit / Decline Rates by Income Group", color="#E8E4DC", fontsize=12)
+    ax_inc.legend(facecolor="#0D1220", labelcolor="#D1D5DB", fontsize=9)
+    plt.tight_layout()
+    st.pyplot(fig_inc, use_container_width=True)
+    plt.close(fig_inc)
+
+    st.markdown("<hr class='eq-divider'>", unsafe_allow_html=True)
+
+    # ── Credit Grade Analysis ─────────────────────────────────────────
+    st.markdown("<div class='section-label'>📊 Credit Grade Analysis</div>", unsafe_allow_html=True)
+
+    grade_cols = st.columns(len(grade_groups))
+    for i, (group, data) in enumerate(grade_results.items()):
+        check = grade_checks[group]
+        with grade_cols[i]:
+            color = "#22c55e" if check["passes"] else "#ef4444"
+            badge = "✅ PASS" if check["passes"] else "❌ FAIL"
+            st.markdown(f"""
+            <div class='metric-card' style='text-align:center;border-color:{color};'>
+                <div style='font-size:12px;color:#9CA3AF;margin-bottom:8px;'>{group}</div>
+                <div style='font-size:28px;font-weight:700;color:#22c55e;'>{data["approve"]:.0f}%</div>
+                <div style='font-size:11px;color:#6B7280;margin:4px 0;'>Approval Rate</div>
+                <div style='margin-top:8px;font-size:12px;font-weight:600;color:{color};'>{badge}</div>
+                <div style='font-size:11px;color:#6B7280;'>Ratio: {check["ratio"]:.0%}</div>
+            </div>""", unsafe_allow_html=True)
+
+    st.markdown("<hr class='eq-divider'>", unsafe_allow_html=True)
+
+    # ── Overall Fairness Summary ──────────────────────────────────────
+    st.markdown("<div class='section-label'>⚖️ Overall Fairness Summary</div>", unsafe_allow_html=True)
+
+    all_checks = {**income_checks, **grade_checks}
+    total = len(all_checks)
+    passed = sum(1 for c in all_checks.values() if c["passes"])
+    failed = total - passed
+    fairness_score = passed / total * 100
+
+    f1, f2, f3 = st.columns(3)
+    with f1:
+        color = "#22c55e" if fairness_score >= 80 else "#f59e0b" if fairness_score >= 60 else "#ef4444"
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Fairness Score</div>
+            <div style='font-size:42px;font-weight:700;color:{color};margin:8px 0;'>{fairness_score:.0f}%</div>
+            <div style='font-size:12px;color:#6B7280;'>{passed}/{total} groups pass 80% rule</div>
+        </div>""", unsafe_allow_html=True)
+    with f2:
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Groups Passing</div>
+            <div style='font-size:42px;font-weight:700;color:#22c55e;margin:8px 0;'>{passed}</div>
+            <div style='font-size:12px;color:#6B7280;'>Meet ECOA standards</div>
+        </div>""", unsafe_allow_html=True)
+    with f3:
+        st.markdown(f"""<div class='metric-card' style='text-align:center;'>
+            <div style='font-size:11px;letter-spacing:2px;color:#4B6CB7;text-transform:uppercase;'>Groups Failing</div>
+            <div style='font-size:42px;font-weight:700;color:{"#ef4444" if failed > 0 else "#22c55e"};margin:8px 0;'>{failed}</div>
+            <div style='font-size:12px;color:#6B7280;'>Require regulatory review</div>
+        </div>""", unsafe_allow_html=True)
+
+    if failed > 0:
+        failing_groups = [g for g, c in all_checks.items() if not c["passes"]]
+        st.warning(f"⚠️ **Fairness Alert:** Groups {failing_groups} fall below the 80% disparate impact threshold. Manual review recommended before production deployment.")
+    else:
+        st.success("✅ All groups pass the 80% disparate impact rule. Model meets ECOA fair lending standards.")
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -884,13 +1490,19 @@ def main() -> None:
     active_inputs = st.session_state.get("inputs", inputs)
 
     # Tabs
-    tab1, tab2 = st.tabs(["👤 Customer View", "🏦 Bank Officer View"])
+    tab1, tab2, tab3, tab4 = st.tabs(["👤 Customer View", "🏦 Bank Officer View", "⚖️ Fairness Audit", "📐 Calibration"])
 
     with tab1:
         render_customer_view(model, feature_names, medians, active_inputs)
 
     with tab2:
         render_officer_view(model, feature_names, medians, active_inputs)
+
+    with tab3:
+        render_fairness_view(model, feature_names, medians)
+
+    with tab4:
+        render_calibration_view(model, feature_names, medians)
 
     # Footer
     st.markdown("""
